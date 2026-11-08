@@ -281,7 +281,9 @@ static Money TunnelBridgeClearCost(TileIndex tile, Price base_price)
 
 		case TransportType::Rail: base_cost += RailClearCost(GetRailType(tile)); break;
 		/* Aqueducts have their own clear price. */
-		case TransportType::Water: base_cost = _price[Price::ClearAqueduct]; break;
+		case TransportType::Water:
+			if (IsBridge(tile)) base_cost = _price[Price::ClearAqueduct];
+			break;
 		default: break;
 	}
 
@@ -325,11 +327,11 @@ CommandCost CmdBuildBridge(DoCommandFlags flags, TileIndex tile_end, TileIndex t
 			if (!ValParamRoadType(roadtype)) return CMD_ERROR;
 			break;
 
-		case TransportType::Rail:
-			if (!ValParamRailType(railtype)) return CMD_ERROR;
+		case TransportType::Water:
 			break;
 
-		case TransportType::Water:
+		case TransportType::Rail:
+			if (!ValParamRailType(railtype)) return CMD_ERROR;
 			break;
 
 		default:
@@ -655,6 +657,9 @@ CommandCost CmdBuildTunnel(DoCommandFlags flags, TileIndex start_tile, Transport
 			if (!ValParamRoadType(roadtype)) return CMD_ERROR;
 			break;
 
+		case TransportType::Water:
+			break;
+
 		default: return CMD_ERROR;
 	}
 
@@ -780,6 +785,7 @@ CommandCost CmdBuildTunnel(DoCommandFlags flags, TileIndex start_tile, Transport
 	switch (transport_type) {
 		case TransportType::Road: cost.AddCost((tiles + 2) * RoadBuildCost(roadtype) * 2); break;
 		case TransportType::Rail: cost.AddCost((tiles + 2) * RailBuildCost(railtype)); break;
+		case TransportType::Water: break;
 		default: NOT_REACHED();
 	}
 
@@ -792,12 +798,18 @@ CommandCost CmdBuildTunnel(DoCommandFlags flags, TileIndex start_tile, Transport
 			MakeRailTunnel(end_tile,   company, ReverseDiagDir(direction), railtype);
 			AddSideToSignalBuffer(start_tile, DiagDirection::Invalid, company);
 			YapfNotifyTrackLayoutChange(start_tile, DiagDirToDiagTrack(direction));
-		} else {
+		} else if (transport_type == TransportType::Road) {
 			if (c != nullptr) c->infrastructure.road[roadtype] += num_pieces * 2; // A full diagonal road has two road bits.
 			RoadType road_rt = RoadTypeIsRoad(roadtype) ? roadtype : INVALID_ROADTYPE;
 			RoadType tram_rt = RoadTypeIsTram(roadtype) ? roadtype : INVALID_ROADTYPE;
 			MakeRoadTunnel(start_tile, company, direction,                 road_rt, tram_rt);
 			MakeRoadTunnel(end_tile,   company, ReverseDiagDir(direction), road_rt, tram_rt);
+		} else {
+			if (c != nullptr) c->infrastructure.water += num_pieces;
+			MakeWaterTunnel(start_tile, company, direction);
+			MakeWaterTunnel(end_tile,   company, ReverseDiagDir(direction));
+			CheckForDockingTile(start_tile);
+			CheckForDockingTile(end_tile);
 		}
 		DirtyCompanyInfrastructureWindows(company);
 	}
@@ -919,11 +931,19 @@ static CommandCost DoClearTunnel(TileIndex tile, DoCommandFlags flags)
 			YapfNotifyTrackLayoutChange(endtile, track);
 
 			if (v != nullptr) TryPathReserve(v);
-		} else {
+		} else if (GetTunnelBridgeTransportType(tile) == TransportType::Road) {
 			/* A full diagonal road tile has two road bits. */
 			UpdateCompanyRoadInfrastructure(GetRoadTypeRoad(tile), GetRoadOwner(tile, RoadTramType::Road), -(int)(len * 2 * TUNNELBRIDGE_TRACKBIT_FACTOR));
 			UpdateCompanyRoadInfrastructure(GetRoadTypeTram(tile), GetRoadOwner(tile, RoadTramType::Tram), -(int)(len * 2 * TUNNELBRIDGE_TRACKBIT_FACTOR));
 
+			DoClearSquare(tile);
+			DoClearSquare(endtile);
+		} else {
+			Owner owner = GetTileOwner(tile);
+			if (Company::IsValidID(owner)) {
+				Company::Get(owner)->infrastructure.water -= len * TUNNELBRIDGE_TRACKBIT_FACTOR;
+				DirtyCompanyInfrastructureWindows(owner);
+			}
 			DoClearSquare(tile);
 			DoClearSquare(endtile);
 		}
@@ -1397,7 +1417,7 @@ static void DrawTile_TunnelBridge(TileInfo *ti)
 				StartSpriteCombine();
 				AddSortableSpriteToDraw(catenary_sprite_base + to_underlying(tunnelbridge_direction), PAL_NONE, *ti, catenary_bounds[tunnelbridge_direction], IsTransparencySet(TransparencyOption::Catenary));
 			}
-		} else {
+		} else if (transport_type == TransportType::Rail) {
 			const RailTypeInfo *rti = GetRailTypeInfo(GetRailType(ti->tile));
 			if (rti->UsesOverlay()) {
 				SpriteID surface = GetCustomRailSprite(rti, ti->tile, RailSpriteType::Tunnel);
@@ -1760,7 +1780,8 @@ static void GetTileDesc_TunnelBridge(TileIndex tile, TileDesc &td)
 	TransportType tt = GetTunnelBridgeTransportType(tile);
 
 	if (IsTunnel(tile)) {
-		td.str = (tt == TransportType::Rail) ? STR_LAI_TUNNEL_DESCRIPTION_RAILROAD : STR_LAI_TUNNEL_DESCRIPTION_ROAD;
+		td.str = (tt == TransportType::Rail) ? STR_LAI_TUNNEL_DESCRIPTION_RAILROAD :
+				(tt == TransportType::Water) ? STR_LAI_BRIDGE_DESCRIPTION_AQUEDUCT : STR_LAI_TUNNEL_DESCRIPTION_ROAD;
 	} else { // IsBridge(tile)
 		td.str = (tt == TransportType::Water) ? STR_LAI_BRIDGE_DESCRIPTION_AQUEDUCT : GetBridgeSpec(GetBridgeType(tile))->transport_name[to_underlying(tt)];
 	}
@@ -2021,6 +2042,25 @@ static VehicleEnterTileStates VehicleEnterTile_TunnelBridge(Vehicle *v, TileInde
 				rv->state = to_underlying(DiagDirToDiagTrackdir(vdir));
 				rv->frame = frame;
 				rv->vehstatus.Reset(VehState::Hidden);
+				return VehicleEnterTileState::EnteredWormhole;
+			}
+		} else if (v->type == VehicleType::Ship) {
+			Ship *ship = Ship::From(v);
+
+			if (ship->state != Track::Wormhole && dir == vdir) {
+				if (frame == _tunnel_visibility_frame[dir]) {
+					ship->tile = tile;
+					ship->state = Track::Wormhole;
+					ship->vehstatus.Set(VehState::Hidden);
+					return VehicleEnterTileState::EnteredWormhole;
+				}
+				return {};
+			}
+
+			if (dir == ReverseDiagDir(vdir) && frame == TILE_SIZE - _tunnel_visibility_frame[dir] && z == 0) {
+				ship->tile = tile;
+				ship->state = DiagDirToDiagTrack(vdir);
+				ship->vehstatus.Reset(VehState::Hidden);
 				return VehicleEnterTileState::EnteredWormhole;
 			}
 		}

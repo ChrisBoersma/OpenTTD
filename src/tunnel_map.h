@@ -85,4 +85,23 @@ inline void MakeRailTunnel(Tile t, Owner o, DiagDirection d, RailType r)
 	SetRailType(t, r);
 }
 
+/**
+ * Makes a water tunnel entrance
+ * @param t the entrance of the tunnel
+ * @param o the owner of the entrance
+ * @param d the direction facing out of the tunnel
+ */
+inline void MakeWaterTunnel(Tile t, Owner o, DiagDirection d)
+{
+	SetTileType(t, TileType::TunnelBridge);
+	SetTileOwner(t, o);
+	t.m2() = 0;
+	t.m3() = 0;
+	t.m4() = 0;
+	t.m5() = to_underlying(TransportType::Water) << 2 | to_underlying(d);
+	SB(t.m6(), 2, 6, 0);
+	t.m7() = 0;
+	t.m8() = 0;
+}
+
 #endif /* TUNNEL_MAP_H */

@@ -30,6 +30,7 @@ static_assert(sizeof(WaterRegionPatchLabel) == sizeof(uint8_t)); // Important fo
 
 static inline TrackBits GetWaterTracks(TileIndex tile) { return TrackdirBitsToTrackBits(GetTileTrackStatus(tile, TransportType::Water, RoadTramType::Invalid).trackdirs); }
 static inline bool IsAqueductTile(TileIndex tile) { return IsBridgeTile(tile) && GetTunnelBridgeTransportType(tile) == TransportType::Water; }
+static inline bool IsWaterWormholeTile(TileIndex tile) { return (IsTunnelTile(tile) && GetTunnelBridgeTransportType(tile) == TransportType::Water) || IsAqueductTile(tile); }
 
 static inline int GetWaterRegionX(TileIndex tile) { return TileX(tile) / WATER_REGION_EDGE_LENGTH; }
 static inline int GetWaterRegionY(TileIndex tile) { return TileY(tile) / WATER_REGION_EDGE_LENGTH; }
@@ -50,7 +51,7 @@ class WaterRegionData {
 
 	DiagDirectionIndexArray<WaterRegionTraversabilityBits> edge_traversability_bits{};
 	std::unique_ptr<WaterRegionPatchLabelArray> tile_patch_labels; ///< Tile patch labels, this may be nullptr in the following trivial cases: region is invalid, region is only land (0 patches), region is only water (1 patch).
-	bool has_cross_region_aqueducts = false;
+	bool has_cross_region_wormholes = false;
 	WaterRegionPatchLabel::BaseType number_of_patches{0}; ///< 0 = no water, 1 = one single patch of water, etc...
 };
 
@@ -104,7 +105,7 @@ public:
 	/**
 	 * @returns Whether the water region contains aqueducts that cross the region boundaries.
 	 */
-	bool HasCrossRegionAqueducts() const { return this->data.has_cross_region_aqueducts; }
+	bool HasCrossRegionWormholes() const { return this->data.has_cross_region_wormholes; }
 
 	/**
 	 * Returns the patch label that was assigned to the tile.
@@ -127,7 +128,7 @@ public:
 	void ForceUpdate()
 	{
 		Debug(Facility::Map, Severity::Notice, "Updating water region ({},{})", GetWaterRegionX(this->tile_area.tile), GetWaterRegionY(this->tile_area.tile));
-		this->data.has_cross_region_aqueducts = false;
+		this->data.has_cross_region_wormholes = false;
 
 		/* Acquire a tile patch label array if this region does not already have one */
 		if (this->data.tile_patch_labels == nullptr) {
@@ -168,13 +169,13 @@ public:
 					if (ft.Follow(tile, dir)) {
 						if (this->tile_area.Contains(ft.new_tile)) {
 							tiles_to_check.push_back(ft.new_tile);
-						} else if (!ft.is_bridge) {
+						} else if (!ft.is_bridge && !ft.is_tunnel) {
 							assert(DistanceManhattan(ft.new_tile, tile) == 1);
 							const auto side = DiagdirBetweenTiles(tile, ft.new_tile);
 							const int local_x_or_y = DiagDirToAxis(side) == Axis::X ? TileY(tile) - TileY(this->tile_area.tile) : TileX(tile) - TileX(this->tile_area.tile);
 							SetBit(this->data.edge_traversability_bits[side], local_x_or_y);
 						} else {
-							this->data.has_cross_region_aqueducts = true;
+							this->data.has_cross_region_wormholes = true;
 						}
 					}
 				}
@@ -402,10 +403,10 @@ void VisitWaterRegionPatchNeighbours(const WaterRegionPatchDesc &water_region_pa
 	for (DiagDirection side : DIAGDIRECTIONS_ALL) VisitAdjacentWaterRegionPatchNeighbours(water_region_patch, side, callback);
 
 	/* Visit neighbouring water patches accessible via cross-region aqueducts */
-	if (current_region.HasCrossRegionAqueducts()) {
+	if (current_region.HasCrossRegionWormholes()) {
 		for (const TileIndex tile : current_region) {
-			if (GetWaterRegionPatchInfo(tile) == water_region_patch && IsAqueductTile(tile)) {
-				const TileIndex other_end_tile = GetOtherBridgeEnd(tile);
+			if (GetWaterRegionPatchInfo(tile) == water_region_patch && IsWaterWormholeTile(tile)) {
+				const TileIndex other_end_tile = GetOtherTunnelBridgeEnd(tile);
 				if (GetWaterRegionIndex(tile) != GetWaterRegionIndex(other_end_tile)) callback(GetWaterRegionPatchInfo(other_end_tile));
 			}
 		}
