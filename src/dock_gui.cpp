@@ -22,6 +22,7 @@
 #include "slope_func.h"
 #include "tilehighlight_func.h"
 #include "company_base.h"
+#include "tunnelbridge.h"
 #include "hotkeys.h"
 #include "gui.h"
 #include "zoom_func.h"
@@ -305,7 +306,8 @@ struct BuildDocksToolbarWindow : Window {
 		if (this->last_clicked_widget == WID_DT_BUILD_AQUEDUCT) {
 			GetOtherAqueductEnd(tile_from, &tile_to);
 		} else if (this->last_clicked_widget == WID_DT_BUILD_TUNNEL) {
-			tile_to = tile_from;
+			Command<Commands::BuildTunnel>::Do(DoCommandFlag::Auto, tile_from, TransportType::Water, INVALID_RAILTYPE, INVALID_ROADTYPE);
+			tile_to = _build_tunnel_endtile == INVALID_TILE ? tile_from : _build_tunnel_endtile;
 		} else {
 			DiagDirection dir = GetInclinedSlopeDirection(GetTileSlope(tile_from));
 			if (IsValidDiagDirection(dir)) {
