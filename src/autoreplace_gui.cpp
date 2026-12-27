@@ -30,6 +30,12 @@
 #include "autoreplace_cmd.h"
 #include "group_cmd.h"
 #include "settings_cmd.h"
+#include "articulated_vehicles.h"
+#include "cargotype.h"
+#include "querystring_gui.h"
+#include "stringfilter_type.h"
+#include "depot_base.h"
+#include "vehicle_cmd.h"
 
 #include "widgets/autoreplace_widget.h"
 
@@ -77,6 +83,8 @@ static const StringID _start_replace_dropdown[] = {
 	STR_REPLACE_VEHICLES_WHEN_OLD,
 };
 
+static VehicleTypeIndexArray<CargoType> _replace_sort_last_cargo_criteria = {CargoFilterCriteria::CF_ANY, CargoFilterCriteria::CF_ANY, CargoFilterCriteria::CF_ANY, CargoFilterCriteria::CF_ANY};
+
 /**
  * Window for the autoreplacing of vehicles.
  */
@@ -95,6 +103,92 @@ class ReplaceVehicleWindow : public Window {
 	RoadType sel_roadtype = INVALID_ROADTYPE; ///< Type of road selected. #INVALID_ROADTYPE to show all.
 	std::array<Scrollbar *, 2> vscroll{};
 	GUIBadgeClasses badge_classes{};
+	CargoType cargo_filter_criteria = CargoFilterCriteria::CF_ANY; ///< Selected cargo filter.
+	StringFilter string_filter{}; ///< Filter for vehicle name.
+	QueryString vehicle_editbox; ///< Filter editbox.
+	TestedEngineDetails right_details{};
+	EngineID right_details_engine = EngineID::Invalid();
+	CargoType right_details_cargo = INVALID_CARGO;
+
+	StringID GetCargoFilterLabel(CargoType cargo_type) const
+	{
+		switch (cargo_type) {
+			case CargoFilterCriteria::CF_ANY: return STR_PURCHASE_INFO_ALL_TYPES;
+			case CargoFilterCriteria::CF_ENGINES: return STR_PURCHASE_INFO_ENGINES_ONLY;
+			case CargoFilterCriteria::CF_NONE: return STR_PURCHASE_INFO_NONE;
+			default: return CargoSpec::Get(cargo_type)->name;
+		}
+	}
+
+	bool FilterByCargo(EngineID engine) const
+	{
+		if (this->cargo_filter_criteria == CargoFilterCriteria::CF_ANY) return true;
+		if (this->cargo_filter_criteria == CargoFilterCriteria::CF_ENGINES) return Engine::Get(engine)->GetPower() != 0;
+
+		CargoTypes refit_mask = GetUnionOfArticulatedRefitMasks(engine, true) & _standard_cargo_mask;
+		return this->cargo_filter_criteria == CargoFilterCriteria::CF_NONE ? refit_mask.None() : refit_mask.Test(this->cargo_filter_criteria);
+	}
+
+	bool FilterByText(const Engine *e)
+	{
+		if (this->string_filter.IsEmpty()) return true;
+
+		this->string_filter.ResetState();
+		this->string_filter.AddLine(GetString(STR_ENGINE_NAME, PackEngineNameDParam(e->index, EngineNameContext::PurchaseList)));
+		return this->string_filter.GetState();
+	}
+
+	DropDownList BuildCargoDropDownList() const
+	{
+		DropDownList list;
+		list.push_back(MakeDropDownListStringItem(this->GetCargoFilterLabel(CargoFilterCriteria::CF_ANY), CargoFilterCriteria::CF_ANY));
+		if (this->vehicle_type == VehicleType::Train) {
+			list.push_back(MakeDropDownListStringItem(this->GetCargoFilterLabel(CargoFilterCriteria::CF_ENGINES), CargoFilterCriteria::CF_ENGINES));
+			list.push_back(MakeDropDownListStringItem(this->GetCargoFilterLabel(CargoFilterCriteria::CF_NONE), CargoFilterCriteria::CF_NONE));
+		}
+
+		Dimension d = GetLargestCargoIconSize();
+		for (const CargoSpec *cs : _sorted_standard_cargo_specs) {
+			list.push_back(MakeDropDownListIconItem(d, cs->GetCargoIcon(), PAL_NONE, cs->name, cs->Index()));
+		}
+		return list;
+	}
+
+	void UpdateRightDetails(EngineID engine)
+	{
+		CargoType cargo = this->cargo_filter_criteria;
+		if (!IsValidCargoType(cargo)) cargo = INVALID_CARGO;
+
+		if (engine == this->right_details_engine && cargo == this->right_details_cargo) return;
+
+		this->right_details_engine = engine;
+		this->right_details_cargo = cargo;
+		this->right_details = {};
+		if (engine == EngineID::Invalid()) return;
+
+		const Engine *e = Engine::Get(engine);
+		this->right_details.FillDefaultCapacities(e);
+
+		if (!IsValidCargoType(cargo)) return;
+
+		TileIndex depot = INVALID_TILE;
+		for (const Depot *d : Depot::Iterate()) {
+			if (GetTileOwner(d->xy) == _local_company && GetDepotVehicleType(d->xy) == this->vehicle_type) {
+				depot = d->xy;
+				break;
+			}
+		}
+		if (depot == INVALID_TILE) return;
+
+		auto [ret, veh_id, refit_capacity, refit_mail, cargo_capacities] = Command<Commands::BuildVehicle>::Do(DoCommandFlag::QueryCost, depot, engine, true, cargo, ClientID::Invalid);
+		if (ret.Failed()) return;
+
+		this->right_details.cost = ret.GetCost() - e->GetCost();
+		this->right_details.capacity = refit_capacity;
+		this->right_details.mail_capacity = refit_mail;
+		this->right_details.cargo = cargo;
+		this->right_details.all_capacities = cargo_capacities;
+	}
 
 	/**
 	 * Figure out if an engine should be added to a list.
@@ -157,6 +251,8 @@ class ReplaceVehicleWindow : public Window {
 			} else {
 				if (!CheckAutoreplaceValidity(this->sel_engine[0], eid, _local_company)) continue;
 			}
+
+			if (!this->FilterByCargo(eid) || (!draw_left && !this->FilterByText(e))) continue;
 
 			list.emplace_back(eid, e->info.variant_id, (side == 0) ? EngineDisplayFlags{} : e->display_flags, 0);
 
@@ -268,7 +364,7 @@ class ReplaceVehicleWindow : public Window {
 	}
 
 public:
-	ReplaceVehicleWindow(WindowDesc &desc, VehicleType vehicletype, GroupID id_g) : Window(desc)
+	ReplaceVehicleWindow(WindowDesc &desc, VehicleType vehicletype, GroupID id_g) : Window(desc), vehicle_editbox(MAX_LENGTH_VEHICLE_NAME_CHARS * MAX_CHAR_LENGTH, MAX_LENGTH_VEHICLE_NAME_CHARS)
 	{
 		this->vehicle_type = vehicletype;
 		this->engines[0].ForceRebuild();
@@ -277,6 +373,8 @@ public:
 		this->sel_engine[0] = EngineID::Invalid();
 		this->sel_engine[1] = EngineID::Invalid();
 		this->show_hidden_engines = _engine_sort_show_hidden_engines[vehicletype];
+		this->cargo_filter_criteria = _replace_sort_last_cargo_criteria[vehicletype];
+		if (this->cargo_filter_criteria < NUM_CARGO && !_standard_cargo_mask.Test(this->cargo_filter_criteria)) this->cargo_filter_criteria = CargoFilterCriteria::CF_ANY;
 
 		this->CreateNestedTree();
 		this->vscroll[0] = this->GetScrollbar(WID_RV_LEFT_SCROLLBAR);
@@ -287,6 +385,8 @@ public:
 		widget->SetLowered(this->show_hidden_engines);
 		this->FinishInitNested(vehicletype);
 
+		this->querystrings[WID_RV_FILTER] = &this->vehicle_editbox;
+		this->vehicle_editbox.cancel_button = QueryString::ACTION_CLEAR;
 		this->sort_criteria = _engine_sort_last_criteria[vehicletype];
 		this->descending_sort_order = _engine_sort_last_order[vehicletype];
 		this->owner = _local_company;
@@ -308,6 +408,10 @@ public:
 				size = maxdim(size, d);
 				break;
 			}
+
+			case WID_RV_CARGO_FILTER_DROPDOWN:
+				size.width = std::max(size.width, GetDropDownListDimension(this->BuildCargoDropDownList()).width + padding.width);
+				break;
 
 			case WID_RV_LEFT_MATRIX:
 			case WID_RV_RIGHT_MATRIX:
@@ -403,6 +507,9 @@ public:
 			case WID_RV_SORT_DROPDOWN:
 				return GetString(GetEngineSortNames(this->window_number)[this->sort_criteria]);
 
+			case WID_RV_CARGO_FILTER_DROPDOWN:
+				return GetString(this->GetCargoFilterLabel(this->cargo_filter_criteria));
+
 			case WID_RV_TRAIN_WAGONREMOVE_TOGGLE:
 				if (const Group *g = Group::GetIfValid(this->sel_group); g != nullptr) {
 					bool remove_wagon = g->flags.Test(GroupFlag::ReplaceWagonRemoval);
@@ -485,11 +592,15 @@ public:
 			/* Draw details panels. */
 			for (int side = 0; side < 2; side++) {
 				if (this->sel_engine[side] != EngineID::Invalid()) {
-					/* Use default engine details without refitting */
-					const Engine *e = Engine::Get(this->sel_engine[side]);
 					TestedEngineDetails ted;
-					ted.cost = 0;
-					ted.FillDefaultCapacities(e);
+					if (side == 1) {
+						this->UpdateRightDetails(this->sel_engine[side]);
+						ted = this->right_details;
+					} else {
+						const Engine *e = Engine::Get(this->sel_engine[side]);
+						ted.cost = 0;
+						ted.FillDefaultCapacities(e);
+					}
 
 					const Rect r = this->GetWidget<NWidgetBase>(side == 0 ? WID_RV_LEFT_DETAILS : WID_RV_RIGHT_DETAILS)->GetCurrentRect()
 							.Shrink(WidgetDimensions::scaled.frametext, WidgetDimensions::scaled.framerect);
@@ -526,6 +637,12 @@ public:
 			case WID_RV_SORT_DROPDOWN:
 				DisplayVehicleSortDropDown(this, this->window_number, this->sort_criteria, WID_RV_SORT_DROPDOWN);
 				break;
+
+			case WID_RV_CARGO_FILTER_DROPDOWN: {
+				static std::string cargo_filter;
+				ShowDropDownList(this, this->BuildCargoDropDownList(), this->cargo_filter_criteria, widget, 0, DropDownOption::Filterable, &cargo_filter);
+				break;
+			}
 
 			case WID_RV_TRAIN_ENGINEWAGON_DROPDOWN: {
 				DropDownList list;
@@ -635,6 +752,17 @@ public:
 				}
 				break;
 
+			case WID_RV_CARGO_FILTER_DROPDOWN:
+				if (this->cargo_filter_criteria != index) {
+					this->cargo_filter_criteria = static_cast<CargoType>(index);
+					_replace_sort_last_cargo_criteria[this->vehicle_type] = this->cargo_filter_criteria;
+					this->engines[0].ForceRebuild();
+					this->engines[1].ForceRebuild();
+					this->reset_sel_engine = true;
+					this->SetDirty();
+				}
+				break;
+
 			case WID_RV_RAIL_TYPE_DROPDOWN: {
 				RailType temp = (RailType)index;
 				if (temp == this->sel_railtype) return; // we didn't select a new one. No need to change anything
@@ -662,6 +790,16 @@ public:
 			case WID_RV_START_REPLACE:
 				this->ReplaceClick_StartReplace(index != 0);
 				break;
+		}
+	}
+
+	void OnEditboxChanged(WidgetID wid) override
+	{
+		if (wid == WID_RV_FILTER) {
+			this->string_filter.SetFilterTerm(this->vehicle_editbox.text.GetText());
+			this->engines[1].ForceRebuild();
+			this->reset_sel_engine = true;
+			this->SetDirty();
 		}
 	}
 
@@ -730,7 +868,10 @@ static constexpr std::initializer_list<NWidgetPart> _nested_replace_rail_vehicle
 			EndContainer(),
 			NWidget(NWID_HORIZONTAL),
 				NWidget(WWT_TEXTBTN, Colours::Grey, WID_RV_SHOW_HIDDEN_ENGINES), SetStringTip(STR_SHOW_HIDDEN_ENGINES_VEHICLE_TRAIN, STR_SHOW_HIDDEN_ENGINES_VEHICLE_TRAIN_TOOLTIP),
-				NWidget(WWT_PANEL, Colours::Grey), SetResize(1, 0), SetFill(1, 1), EndContainer(),
+				NWidget(WWT_DROPDOWN, Colours::Grey, WID_RV_CARGO_FILTER_DROPDOWN), SetResize(1, 0), SetFill(1, 1), SetToolTip(STR_TOOLTIP_FILTER_CRITERIA),
+			EndContainer(),
+			NWidget(WWT_PANEL, Colours::Grey),
+				NWidget(WWT_EDITBOX, Colours::Grey, WID_RV_FILTER), SetResize(1, 0), SetFill(1, 0), SetPadding(2), SetStringTip(STR_LIST_FILTER_OSKTITLE, STR_LIST_FILTER_TOOLTIP),
 			EndContainer(),
 		EndContainer(),
 	EndContainer(),
@@ -792,7 +933,10 @@ static constexpr std::initializer_list<NWidgetPart> _nested_replace_road_vehicle
 			EndContainer(),
 			NWidget(NWID_HORIZONTAL),
 				NWidget(WWT_TEXTBTN, Colours::Grey, WID_RV_SHOW_HIDDEN_ENGINES), SetStringTip(STR_SHOW_HIDDEN_ENGINES_VEHICLE_TRAIN, STR_SHOW_HIDDEN_ENGINES_VEHICLE_TRAIN_TOOLTIP),
-				NWidget(WWT_PANEL, Colours::Grey), SetResize(1, 0), SetFill(1, 1), EndContainer(),
+				NWidget(WWT_DROPDOWN, Colours::Grey, WID_RV_CARGO_FILTER_DROPDOWN), SetResize(1, 0), SetFill(1, 1), SetToolTip(STR_TOOLTIP_FILTER_CRITERIA),
+			EndContainer(),
+			NWidget(WWT_PANEL, Colours::Grey),
+				NWidget(WWT_EDITBOX, Colours::Grey, WID_RV_FILTER), SetResize(1, 0), SetFill(1, 0), SetPadding(2), SetStringTip(STR_LIST_FILTER_OSKTITLE, STR_LIST_FILTER_TOOLTIP),
 			EndContainer(),
 		EndContainer(),
 	EndContainer(),
@@ -848,7 +992,10 @@ static constexpr std::initializer_list<NWidgetPart> _nested_replace_vehicle_widg
 			EndContainer(),
 			NWidget(NWID_HORIZONTAL),
 				NWidget(WWT_TEXTBTN, Colours::Grey, WID_RV_SHOW_HIDDEN_ENGINES), SetStringTip(STR_SHOW_HIDDEN_ENGINES_VEHICLE_TRAIN, STR_SHOW_HIDDEN_ENGINES_VEHICLE_TRAIN_TOOLTIP),
-				NWidget(WWT_PANEL, Colours::Grey), SetResize(1, 0), SetFill(1, 1), EndContainer(),
+				NWidget(WWT_DROPDOWN, Colours::Grey, WID_RV_CARGO_FILTER_DROPDOWN), SetResize(1, 0), SetFill(1, 1), SetToolTip(STR_TOOLTIP_FILTER_CRITERIA),
+			EndContainer(),
+			NWidget(WWT_PANEL, Colours::Grey),
+				NWidget(WWT_EDITBOX, Colours::Grey, WID_RV_FILTER), SetResize(1, 0), SetFill(1, 0), SetPadding(2), SetStringTip(STR_LIST_FILTER_OSKTITLE, STR_LIST_FILTER_TOOLTIP),
 			EndContainer(),
 		EndContainer(),
 	EndContainer(),
